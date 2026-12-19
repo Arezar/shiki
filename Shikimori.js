@@ -535,7 +535,7 @@
         type: escapeHtml(kindTitle),
         rate: escapeHtml(data.score == null ? '—' : data.score),
         title: escapeHtml(title || 'Без названия'),
-        season: escapeHtml(data.season || year || '')
+        year: escapeHtml(year)
       });
       element.on('hover:focus', function () {
         if (typeof handlers.focus === 'function') handlers.focus(null, data);
@@ -563,14 +563,14 @@
     var items = [];
     var seenIds = {};
     var html = $("<div class='LMEShikimori-module'></div>");
-    var head = $("<div class='LMEShikimori-head torrent-filter'><div class='LMEShikimori__home simple-button simple-button--filter selector'>Главная</div><div class='LMEShikimori__title-search simple-button simple-button--filter selector'>Поиск по названию</div><div class='LMEShikimori__filters simple-button simple-button--filter selector'>Фильтры</div><div class='LMEShikimori__sort simple-button simple-button--filter selector'>Сортировка</div></div>");
+    var head = $('<div class="LMEShikimori-head torrent-filter"></div>');
+    var filtersButton;
     var body = $('<div class="LMEShikimori-catalog--list category-full"></div>');
     var inited = false;
     var loading = false;
     var hasMore = true;
     var currentPage = 0;
     var pageSize = 36;
-    var headerReady = false;
     var last = null;
     var self = this;
     var filterDefaults = Lampa.Storage.get(FILTERS_STORAGE_KEY, {}) || {};
@@ -771,10 +771,53 @@
       return values.length ? values.join(' · ') : 'Не выбрано';
     }
 
-    function activeFilterCount() {
-      return ['genres', 'type', 'status', 'score', 'rating', 'duration', 'year', 'season'].filter(function (key) {
-        return filterSummary(key) !== 'Не выбрано';
+    function activeFilterCount(state) {
+      // Count conditions even when the genre labels are still loading.
+      return ['genre', 'kind', 'status', 'score', 'rating', 'duration', 'seasons'].filter(function (key) {
+        return !!state[key];
       }).length;
+    }
+
+    function headerButton(key, title, icon, label) {
+      var svg = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+        'stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">' + icon + '</svg>';
+      head.append('<div class="LMEShikimori__' + key + ' simple-button selector" aria-label="' +
+        escapeHtml(title) + '">' + svg + '<span>' + label + '</span></div>');
+      return head.find('.LMEShikimori__' + key);
+    }
+
+    function createHeader() {
+      var period = groupSummary(['year', 'season']);
+      if (!appliedFilters.seasons) period = 'Все сезоны';
+      var count = activeFilterCount(appliedFilters);
+      var sort = filters.sort.items.filter(function (item) { return item.selected; })[0];
+      var sortLabel = sort.code === 'episodes' ? 'По числу серий' : sort.title;
+      var home = headerButton('home', 'Главная', '<path d="M3 10l9-7 9 7v10H15v-7H9v7H3z"/>', 'Главная');
+      var searchButton = headerButton('title-search', 'Поиск по названию',
+        '<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>', 'Поиск');
+      filtersButton = headerButton('filters', 'Фильтры, ' + period + ', активных условий ' + count,
+        '<path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>',
+        '<span class="LMEShikimori__prefix">Фильтры · </span>' + escapeHtml(period) +
+        (count ? ' <b class="LMEShikimori__count">' + count + '</b>' : ''));
+      var sortButton = headerButton('sort', 'Сортировка, ' + sort.title,
+        '<path d="M7 4v16m-4-4 4 4 4-4m6 4V4m-4 4 4 4"/>', escapeHtml(sortLabel));
+
+      home.on('hover:enter', function () {
+        filterState = $.extend({}, defaultFilterState);
+        applyFilters();
+      });
+      searchButton.on('hover:enter', function () {
+        last = searchButton;
+        openTitleSearch();
+      });
+      filtersButton.on('hover:enter', function () {
+        last = filtersButton;
+        mainFilterMenu();
+      });
+      sortButton.on('hover:enter', function () {
+        last = sortButton;
+        openSortMenu();
+      });
     }
 
     function selectedSingle(filter, value) {
@@ -965,12 +1008,10 @@
     }
 
     function openSortMenu() {
-      var sortButton = head.find('.LMEShikimori__sort');
       Lampa.Select.show({
         title: 'Сортировка',
         items: filters.sort.items,
         onBack: function () {
-          last = sortButton;
           Lampa.Controller.toggle('content');
         },
         onSelect: function (chosen) {
@@ -1012,7 +1053,7 @@
       Lampa.Select.show({
         title: 'Фильтры Shikimori',
         items: [
-          { title: 'Показать результаты', subtitle: 'Активных условий: ' + activeFilterCount(), applyFilters: true },
+          { title: 'Показать результаты', subtitle: 'Активных условий: ' + activeFilterCount(filterState), applyFilters: true },
           { title: 'Основное', subtitle: groupSummary(['genres', 'type', 'status']), group: 'basic' },
           { title: 'Рейтинг и формат', subtitle: groupSummary(['score', 'rating', 'duration']), group: 'quality' },
           { title: 'Год выпуска', subtitle: filterSummary('year'), group: 'year' },
@@ -1034,6 +1075,13 @@
       });
     }
 
+    function refreshCatalogue() {
+      // The content controller rebuilds its collection when the user returns from a menu.
+      // Restarting the activity now would dismiss an open selector or keyboard.
+      var current = Lampa.Controller.enabled && Lampa.Controller.enabled();
+      if (!current || current.name === 'content') self.activity.toggle();
+    }
+
     function clearLoadingStatus() {
       if (loadingStatus && typeof loadingStatus.remove === 'function') loadingStatus.remove();
       loadingStatus = null;
@@ -1041,12 +1089,12 @@
 
     function showLoadingStatus(page, retry) {
       clearLoadingStatus();
-      loadingStatus = $('<div class="LMEShikimori__loading-info"></div>');
-      if (loadingStatus && typeof loadingStatus.text === 'function') {
-        var message = retry
-          ? 'Повторная загрузка каталога…'
-          : (page > 1 ? 'Загружается следующая страница…' : 'Загружается каталог Shikimori…');
-        loadingStatus.text(message);
+      var message = retry ? 'Повторная загрузка каталога…'
+        : (page > 1 ? 'Загружается следующая страница…' : 'Загружается каталог Shikimori…');
+      loadingStatus = $('<div class="LMEShikimori__loading-info" role="status"></div>');
+      loadingStatus.append($('<div class="LMEShikimori__loading-text"></div>').text(message));
+      for (var i = 0; i < (items.length ? 6 : 12); i++) {
+        loadingStatus.append('<div class="LMEShikimori__placeholder" aria-hidden="true"></div>');
       }
       body.append(loadingStatus);
       scroll.minus();
@@ -1061,16 +1109,18 @@
 
     function showRetry(page, message) {
       clearRetry();
-      retryStatus = $('<div class="LMEShikimori__retry-info"></div>');
+      retryStatus = $('<div class="LMEShikimori__retry-info" role="alert"></div>');
       if (retryStatus && typeof retryStatus.text === 'function') {
-        retryStatus.text('Не удалось загрузить данные: ' + message);
+        var summary = items.length ? 'Не удалось загрузить следующую страницу' : 'Не удалось загрузить каталог';
+        retryStatus.text(summary + '. ' + String(message).slice(0, 180));
       }
       retryButton = $('<div class="simple-button simple-button--filter selector LMEShikimori__retry">Повторить загрузку</div>');
-      retryButton.on('hover:enter', function () {
+      retryButton.on('hover:focus', function () {
+        scroll.update(retryButton, true);
+      }).on('hover:enter', function () {
         if (!inited || loading) return;
         clearRetry();
         last = items.length ? items[items.length - 1].render() : false;
-        self.activity.loader(true);
         loadPage(page, true);
       });
       // Keep pagination errors after the loaded cards so the retry action follows
@@ -1078,25 +1128,7 @@
       body.append(retryStatus);
       body.append(retryButton);
       last = retryButton;
-      self.activity.loader(false);
-      self.activity.toggle();
-    }
-
-    function reloadCurrent() {
-      if (!inited) return;
-      clearRetry();
-      clearLoadingStatus();
-      network.clear();
-      lookupNetwork.clear();
-      items.forEach(function (item) { item.destroy(); });
-      items = [];
-      seenIds = {};
-      body.empty();
-      currentPage = 0;
-      hasMore = true;
-      loading = false;
-      self.activity.loader(true);
-      loadPage(1);
+      refreshCatalogue();
     }
 
     this.create = function () {
@@ -1106,8 +1138,9 @@
       // Each activity owns one query. Menu edits only affect the next activity.
       appliedFilters = buildFilterParams();
       restoreFilterSelection();
-      this.activity.loader(true);
-      this.headeraction();
+      // Lampa's full-screen loader hides the activity body, including our placeholders.
+      this.activity.loader(false);
+      createHeader();
 
       scroll.onWheel = function (step) {
         if (!Lampa.Controller.own(_this)) _this.start();
@@ -1115,7 +1148,7 @@
         else Navigator.move('up');
       };
       scroll.onEnd = function () {
-        if (!inited || loading || !hasMore) return;
+        if (!inited || loading || !hasMore || retryButton) return;
         loadPage(currentPage + 1);
       };
 
@@ -1149,8 +1182,7 @@
           return;
         }
         self.build(result);
-        self.activity.loader(false);
-        self.activity.toggle();
+        refreshCatalogue();
       }
 
       function failed(error) {
@@ -1160,42 +1192,41 @@
         var message = network.errorDecode ? network.errorDecode(error, error && error.statusText) :
           (error && error.message) || 'Ошибка сети';
         showRetry(page, message);
-        Lampa.Noty.show('Не удалось загрузить ' + (page > 1 ? 'следующую страницу' : 'каталог') + ': ' + escapeHtml(message) + '. Нажмите «Повторить загрузку».');
       }
 
       API.main(params, complete, failed, network);
     }
 
-    this.headeraction = function () {
-      if (headerReady) return;
-      headerReady = true;
-
-      var filtersButton = head.find('.LMEShikimori__filters');
-      filtersButton.off('hover:enter').on('hover:enter', function () {
-        last = filtersButton;
-        mainFilterMenu();
-      });
-      var titleSearchButton = head.find('.LMEShikimori__title-search');
-      titleSearchButton.off('hover:enter').on('hover:enter', function () {
-        last = titleSearchButton;
-        openTitleSearch();
-      });
-      var sortButton = head.find('.LMEShikimori__sort');
-      sortButton.off('hover:enter').on('hover:enter', function () {
-        last = sortButton;
-        openSortMenu();
-      });
-      head.find('.LMEShikimori__home').off('hover:enter').on('hover:enter', function () {
-        Lampa.Activity.push({ url: '', title: 'Shikimori', component: 'LMEShikimori', page: 1 });
-      });
-    };
-
     this.empty = function () {
-      var empty = new Lampa.Empty();
-      html.empty().append(empty.render(true));
-      this.start = empty.start.bind(empty);
-      this.activity.loader(false);
-      this.activity.toggle();
+      var empty = $('<div class="LMEShikimori__empty"></div>');
+      var actions = $('<div class="LMEShikimori__actions"></div>');
+      var query = appliedFilters.search;
+      var filtered = activeFilterCount(appliedFilters) > 0;
+      var message = query ? 'По запросу «' + query + '» ничего не найдено' : 'Ничего не найдено';
+      empty.append($('<div class="LMEShikimori__message" role="status"></div>').text(message));
+
+      function action(title, handler) {
+        var button = $('<div class="simple-button selector"></div>').text(title);
+        button.on('hover:enter', handler);
+        actions.append(button);
+        if (!last) last = button;
+      }
+
+      last = null;
+      if (currentPage > 1) action('К первой странице', applyFilters);
+      if (filtered) action('Сбросить фильтры', function () {
+        // Keep the title, but allow matches outside the current season.
+        filterState = { search: query, sort: appliedFilters.sort, seasons: '' };
+        applyFilters();
+      });
+      if (query) action('Очистить поиск', function () {
+        filterState.search = '';
+        applyFilters();
+      });
+      if (!last) action('Изменить фильтры', mainFilterMenu);
+      body.append(empty.append(actions));
+      scroll.minus();
+      refreshCatalogue();
     };
 
     this.body = function (data) {
@@ -1246,6 +1277,14 @@
       var activeActivity = Lampa.Activity.active();
       if (activeActivity && activeActivity.activity && activeActivity.activity !== this.activity) return;
       Lampa.Controller.add('content', {
+        link: this,
+        'long': function () {
+          lookupNetwork.clear();
+          if (typeof scroll.reset === 'function') scroll.reset();
+          else scroll.update(head);
+          last = filtersButton;
+          Lampa.Controller.collectionFocus(last, scroll.render());
+        },
         toggle: function () {
           Lampa.Controller.collectionSet(scroll.render());
           Lampa.Controller.collectionFocus(last || false, scroll.render());
@@ -1274,7 +1313,6 @@
 
     this.destroy = function () {
       // Filters and title search are session-scoped: leaving the catalogue resets them.
-      // Keep the standalone sort preference, which is not a filter condition.
       Lampa.Storage.set(FILTERS_STORAGE_KEY, { seasons: getSeason(new Date()), sort: 'popularity' });
       inited = false;
       loading = false;
@@ -1327,8 +1365,8 @@
       var details = view.find('.full-descr__right');
       if (details.length) {
         details.find('.shikimori-fandubbers, .shikimori-fansubbers').remove();
-        appendInfo(details, 'shikimori-fandubbers', 'Fan Dubbers', valuesToText(data.fandubbers));
-        appendInfo(details, 'shikimori-fansubbers', 'Fan Subbers', valuesToText(data.fansubbers));
+        appendInfo(details, 'shikimori-fandubbers', 'Любительская озвучка', valuesToText(data.fandubbers));
+        appendInfo(details, 'shikimori-fansubbers', 'Любительские субтитры', valuesToText(data.fansubbers));
       }
 
       var rateLine = view.find('.full-start-new__rate-line');
@@ -1422,15 +1460,62 @@
     Lampa.Storage.set('lme_shikimori_oauth_state', '');
     var manifest = {
       type: "other",
-      version: "0.3",
+      version: "0.4",
       name: "LME Shikimori",
       description: "Shikimori catalogue, native Lampa cards and filters",
       component: "LMEShikimori"
     };
     Lampa.Manifest.plugins = manifest;
     //Set Style and Template
-    Lampa.Template.add('LMEShikimoriStyle', "<style>.LMEShikimori-head.torrent-filter{display:flex;flex-wrap:wrap;align-items:center;gap:.6em;margin-left:1.5em}.LMEShikimori__kind{position:absolute;left:.5em;top:.5em;z-index:3;background:#ff4242;color:#fff}.LMEShikimori__loading-info,.LMEShikimori__retry-info{display:block;min-height:3em;padding:1.2em 1.5em;opacity:.85}.LMEShikimori__retry{margin:0 1.5em 1.5em}</style>");
-    Lampa.Template.add("LMEShikimori-Card", "<div class=\"card selector layer--visible layer--render\"><div class=\"card__view\"><img src=\"{img}\" class=\"card__img\" /><div class=\"card__type LMEShikimori__kind\">{type}</div><div class=\"card__vote\">{rate}</div><div class=\"card__season\">{season}</div></div><div class=\"card__title\">{title}</div></div>");
+    Lampa.Template.add('LMEShikimoriStyle', [
+      '<style>',
+      '.LMEShikimori-head.torrent-filter { display:flex; flex-wrap:wrap; align-items:center; margin:0 1.1em 1.15em }',
+      '.LMEShikimori-head .simple-button { margin:.34em; padding:0 .95em; justify-content:center; background:#303235; font-size:1.2em; min-width:0 }',
+      '.LMEShikimori-head .simple-button.focus { background:#fff; color:#141518 }',
+      '.LMEShikimori-head .simple-button > svg { width:1.16em; height:1.16em; flex-shrink:0 }',
+      '.LMEShikimori-head .simple-button > svg + span { margin:0 0 0 .55em; white-space:nowrap }',
+      '.LMEShikimori__count { display:inline-block; font-size:.8em; line-height:1.5; min-width:1.5em; border-radius:1em; text-align:center; background:#b22638; color:white }',
+      '.LMEShikimori-module .LMEShikimori-catalog--list .card, .LMEShikimori__placeholder { width:16.66666%; padding:0 .5em 1.5em; display:flex; flex-direction:column; min-width:0 }',
+      '.LMEShikimori-module .card__view { margin-bottom:.85em }',
+      '.LMEShikimori-module .card__title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; overflow-wrap:anywhere; text-wrap:balance; font-size:1.23em; line-height:1.24; max-height:3.72em; min-height:2.48em; margin-bottom:auto }',
+      '.LMEShikimori-module .card__age { font-size:1em; color:#c5c7cc; margin-top:.48em }',
+      '.LMEShikimori-module .card__vote { background:rgba(16,16,20,.86) }',
+      '.LMEShikimori-module .card__type.LMEShikimori__kind { position:absolute; z-index:3; font-size:.94em; font-weight:700; background:#b22638; color:#fff; top:.65em; left:.65em; padding:.33em .52em; border-radius:.42em }',
+      '.LMEShikimori__loading-info { display:flex; flex-wrap:wrap; width:100% }',
+      '.LMEShikimori__loading-text { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0) }',
+      '.LMEShikimori__placeholder:before, .LMEShikimori__placeholder:after { content:""; display:block; background:rgba(150,155,165,.21); border-radius:1em; padding-bottom:150% }',
+      '.LMEShikimori__placeholder:after { padding:0; width:75%; height:1em; margin-top:1em }',
+      '.LMEShikimori__retry-info { width:100%; padding:1.2em .5em; font-size:1.2em; line-height:1.4; overflow-wrap:anywhere }',
+      '.LMEShikimori-module .LMEShikimori__retry { margin:0 .4em 1.5em }',
+      '.LMEShikimori__empty { width:100%; text-align:center; padding:5em 1em 2em }',
+      '.LMEShikimori__message { margin:0 auto .8em; max-width:30em; font-size:1.65em; line-height:1.35; overflow-wrap:anywhere }',
+      '.LMEShikimori__actions { display:flex; justify-content:center; flex-wrap:wrap }',
+      '.LMEShikimori__actions .simple-button { margin:.35em; justify-content:center }',
+      '@media (max-width:900px) {',
+      '  .LMEShikimori-module .LMEShikimori-catalog--list .card, .LMEShikimori__placeholder { width:25% }',
+      '}',
+      '@media (max-width:650px) {',
+      '  .LMEShikimori-module .LMEShikimori-catalog--list .card, .LMEShikimori__placeholder { width:33.3333% }',
+      '}',
+      '@media (max-width:520px) {',
+      '  .LMEShikimori-module .LMEShikimori-catalog--list .card, .LMEShikimori__placeholder { width:50%; padding-bottom:1.9em }',
+      '  .LMEShikimori-head.torrent-filter { margin-top:.75em }',
+      '  .LMEShikimori-head .simple-button { width:calc(50% - 8px); margin:4px; font-size:14px; padding:0 .2em }',
+      '  .LMEShikimori-module .simple-button { min-height:44px }',
+      '  .LMEShikimori__prefix { display:none }',
+      '  .LMEShikimori-module .card__title { font-size:15px }',
+      '  .LMEShikimori-module .card__age { font-size:12px }',
+      '  .LMEShikimori-module .card__type.LMEShikimori__kind { font-size:11px }',
+      '  .LMEShikimori-module .card__vote { font-size:16px }',
+      '  .LMEShikimori__empty { padding-top:3em }',
+      '}',
+      '@media (max-width:350px) {',
+      '  .LMEShikimori-head .simple-button > svg { display:none }',
+      '  .LMEShikimori-head .simple-button > svg + span { margin:0 }',
+      '}',
+      '</style>'
+    ].join(''));
+    Lampa.Template.add("LMEShikimori-Card", "<div class=\"card selector layer--visible layer--render\"><div class=\"card__view\"><img src=\"{img}\" class=\"card__img\" /><div class=\"card__type LMEShikimori__kind\">{type}</div><div class=\"card__vote\">{rate}</div></div><div class=\"card__title\">{title}</div><div class=\"card__age\">{year}</div></div>");
     Lampa.Component.add(manifest.component, Component$1);
     //Set Franchise for FullCard
     Component();

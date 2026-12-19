@@ -31,7 +31,6 @@ const storage = {
   lme_shikimori_oauth_state: 'legacy-state'
 };
 let lastTemplate = null;
-let emptyCreated = 0;
 const scrollInstances = [];
 const selectCalls = [];
 const layerVisibleCalls = [];
@@ -145,18 +144,14 @@ const Lampa = {
   },
   Utils: { protocol: () => 'https://' },
   Arrays: { destroy() {} },
-  Empty: function () {
-    emptyCreated++;
-    this.render = () => new FakeJQuery('empty');
-    const instance = this;
-    this.start = function () { assert.equal(this, instance, 'Empty.start must run on the Empty instance'); };
-  },
+  Empty: function () { assert.fail('the standalone empty screen removes the catalogue toolbar'); },
   Scroll: function () {
     scrollInstances.push(this);
     this.append = () => {};
     this.render = () => new FakeJQuery('scroll');
     this.minus = () => {};
     this.update = () => {};
+    this.reset = () => { this.resetCalled = true; };
     this.destroy = function () {};
   }
 };
@@ -504,10 +499,11 @@ function testTvFriendlyFilterGroupsAndBackNavigation() {
   assert.ok(titleSearchButton && titleSearchButton.handlers['hover:enter'], 'title search must have its own remote button');
   assert.ok(sortButton && sortButton.handlers['hover:enter'], 'sort must have its own remote button');
   assert.ok(homeButton && homeButton.handlers['hover:enter'], 'home button must be reachable by remote activation');
-  assert.match(source, /Главная/);
-  assert.match(source, /Поиск по названию/);
-  assert.match(source, />Фильтры</);
-  assert.match(source, />Сортировка</);
+  const header = jqueryInstances.findLast(item => String(item.selector).includes('LMEShikimori-head'));
+  assert.equal(header.nodes.length, 4);
+  assert.ok(header.nodes.every(node => node.includes('<svg') && node.includes('aria-label=')));
+  assert.match(header.nodes[2], /активных условий 2/);
+  assert.match(header.nodes[3], /По популярности/);
   const filterMenusBeforeSearch = selectCalls.length;
   titleSearchButton.handlers['hover:enter']();
   assert.ok(lastInputEdit, 'title search button should open the text input directly');
@@ -658,17 +654,83 @@ function testPaginationDeduplicationAndDestroy() {
 }
 
 function testEmptyRestoredPage() {
-  ajaxCalls.length = 0;
-  const before = emptyCreated;
-  const component = new api.Component({ page: 2 });
-  component.activity = { loader() {}, toggle() {} };
-  component.create();
-
-  const request = ajaxCalls.find(item => item.options.url === 'https://shikimori.io/api/graphql');
-  request.xhr.resolve({ data: { animes: [] } });
-  component.start();
-  assert.equal(emptyCreated, before + 1, 'empty state must render when a restored page is empty');
+  const component = openCatalogue({ page: 2 });
+  latestPage().xhr.resolve({ data: { animes: [] } });
+  assert.equal(lastCollectionFocus.textContent, 'К первой странице');
+  lastCollectionFocus.handlers['hover:enter']();
+  assert.equal(activityPushCalls.at(-1).page, 1);
   component.destroy();
+}
+
+function testEmptySearchActions() {
+  const component = openCatalogue({ search: 'Cowboy Bebop', kind: 'tv', sort: 'ranked' });
+  const root = jqueryInstances.findLast(item => String(item.selector).includes('LMEShikimori-module'));
+  const scroll = root.nodes[0];
+  latestPage().xhr.resolve({ data: { animes: [] } });
+  assert.equal(root.nodes[0], scroll, 'empty results keep the catalogue header and controller');
+  assert.equal(lastCollectionFocus.textContent, 'Сбросить фильтры');
+  lastCollectionFocus.handlers['hover:enter']();
+  const reset = activityPushCalls.at(-1);
+  assert.equal(reset.search, 'Cowboy Bebop');
+  assert.equal(reset.seasons, '');
+  assert.equal(reset.kind, undefined);
+  assert.equal(reset.sort, 'ranked');
+  component.destroy();
+
+  const unfiltered = openCatalogue({ search: 'Unknown', seasons: '' });
+  latestPage().xhr.resolve({ data: { animes: [] } });
+  assert.equal(lastCollectionFocus.textContent, 'Очистить поиск');
+  lastCollectionFocus.handlers['hover:enter']();
+  assert.equal(activityPushCalls.at(-1).search, undefined);
+  unfiltered.destroy();
+}
+
+function testCatalogueHeaderAndRemote() {
+  api.runtimeCache.genres = null;
+  const component = openCatalogue({ seasons: '199x', genre: '1,2', sort: 'episodes' });
+  const header = jqueryInstances.findLast(item => String(item.selector).includes('LMEShikimori-head'));
+  assert.match(header.nodes[2], /1990-е/);
+  assert.match(header.nodes[2], /активных условий 2/, 'count genres before labels arrive');
+  assert.match(header.nodes[3], /По числу серий/);
+  const loading = jqueryInstances.findLast(item => String(item.selector).includes('LMEShikimori__loading-info'));
+  assert.equal(loading.nodes.filter(item => String(item).includes('LMEShikimori__placeholder')).length, 12);
+  latestPage().xhr.resolve({ data: { animes: [{ id: 1, name: 'Bebop' }] } });
+  assert.ok(loading.removed);
+  const card = jqueryInstances.findLast(item => item.selector === 'LMEShikimori-Card');
+  card.handlers['hover:focus']();
+  controllerCollections.content.long();
+  assert.ok(scrollInstances.at(-1).resetCalled);
+  assert.equal(lastCollectionFocus.selector, '.LMEShikimori__filters');
+  lastCollectionFocus.handlers['hover:enter']();
+  assert.equal(selectCalls.at(-1).title, 'Фильтры Shikimori');
+  component.destroy();
+}
+
+function testLoadingDoesNotDismissMenus() {
+  const component = openCatalogue();
+  component.start();
+  let toggles = 0;
+  component.activity.toggle = () => { toggles++; };
+  clickHeader('filters');
+  Lampa.Controller.enabled = () => ({ name: 'select' });
+  try {
+    latestPage().xhr.resolve({ data: { animes: [{ id: 1, name: 'Anime' }] } });
+    assert.equal(toggles, 0, 'the response must not close the active selector');
+    selectCalls.at(-1).onBack();
+    assert.equal(lastCollectionFocus.selector, '.LMEShikimori__filters');
+  } finally {
+    delete Lampa.Controller.enabled;
+    component.destroy();
+  }
+}
+
+function testFullCardCredits() {
+  const before = jqueryInstances.length;
+  const object = { id: 1429, shikimoriId: 25777, activity: { render: () => 'full' } };
+  listeners.full({ type: 'complite', object });
+  ajaxCalls.at(-1).xhr.resolve({ fandubbers: ['Studio'], fansubbers: [{ name: 'Group' }] });
+  const labels = jqueryInstances.slice(before).filter(item => item.textContent).map(item => item.textContent);
+  assert.deepEqual(labels, ['Любительская озвучка', 'Studio', 'Любительские субтитры', 'Group']);
 }
 
 function testCatalogueRetryAfterInitialFailure() {
@@ -688,7 +750,11 @@ function testCatalogueRetryAfterInitialFailure() {
   assert.ok(firstRequest, 'initial catalogue request should start');
   const initialLoading = jqueryInstances.filter(item => String(item.selector).indexOf('LMEShikimori__loading-info') !== -1).pop();
   assert.ok(initialLoading && source.includes('Загружается каталог Shikimori'), 'initial load should render a visible progress status');
+  const notifications = notyCalls.length;
   firstRequest.xhr.reject(503, { message: 'Service unavailable' });
+  assert.equal(notyCalls.length, notifications, 'the retry message is already visible inline');
+  scrollInstances.at(-1).onEnd();
+  assert.equal(graphqlRequests().length, 1, 'wait for explicit retry after failure');
   assert.equal(initialLoading.removed, true, 'loading status should be removed after a request failure');
 
   const retry = jqueryInstances.find(item => String(item.selector).indexOf('LMEShikimori__retry">') !== -1);
@@ -935,6 +1001,10 @@ testResetFiltersClearsCheckboxState();
 testTvFriendlyFilterGroupsAndBackNavigation();
 testPaginationDeduplicationAndDestroy();
 testEmptyRestoredPage();
+testEmptySearchActions();
+testCatalogueHeaderAndRemote();
+testLoadingDoesNotDismissMenus();
+testFullCardCredits();
 testCatalogueRetryAfterInitialFailure();
 testPaginationRetryStaysAfterExistingCardsAndRestoresFocus();
 testLegacyCardFallbackSafety();
@@ -946,4 +1016,4 @@ testInvalidActivityFilters();
 testLookupLifecycle();
 testFullCardSeasonIdentity();
 
-process.stdout.write('Shikimori smoke tests: PASS (21 groups)\n');
+process.stdout.write('Shikimori smoke tests: PASS (25 groups)\n');
