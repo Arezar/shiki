@@ -1,6 +1,8 @@
 (function () {
   'use strict';
 
+  var SHIKIMORI_ORIGIN = 'https://shikimori.io';
+
   function escapeHtml(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, function (character) {
       return {
@@ -56,22 +58,29 @@
     var url = String(value || '').trim();
     if (/^https?:\/\//i.test(url)) return url;
     if (/^\/\//.test(url)) return 'https:' + url;
-    if (/^\//.test(url)) return 'https://shikimori.one' + url;
+    if (/^\//.test(url)) return SHIKIMORI_ORIGIN + url;
     return '';
   }
 
   function NetworkManager(timeout) {
     var active = [];
+    var generation = 0;
     var defaultTimeout = timeout || 15000;
 
     function track(options) {
       var requestOptions = $.extend({}, options);
+      var token = generation;
+      var onSuccess = requestOptions.success;
       var onError = requestOptions.error;
+
+      requestOptions.success = function () {
+        if (token === generation && typeof onSuccess === 'function') onSuccess.apply(this, arguments);
+      };
 
       requestOptions.error = function (xhr, status, error) {
         // Explicit clear() cancellation is lifecycle cleanup, not a failed request.
         // Do not let an aborted lookup start a fallback chain after the screen closes.
-        if (status === 'abort' || (xhr && xhr.statusText === 'abort')) return;
+        if (token !== generation || status === 'abort' || (xhr && xhr.statusText === 'abort')) return;
         if (typeof onError === 'function') onError(xhr, status, error);
       };
 
@@ -123,6 +132,7 @@
     };
 
     this.clear = function () {
+      generation++;
       active.slice().forEach(function (xhr) {
         try {
           if (xhr && typeof xhr.abort === 'function') xhr.abort();
@@ -218,10 +228,10 @@
     };
 
     if (network && typeof network.postJson === 'function') {
-      network.postJson('https://shikimori.one/api/graphql', payload, complete, failed);
+      network.postJson(SHIKIMORI_ORIGIN + '/api/graphql', payload, complete, failed);
     } else {
       $.ajax({
-        url: 'https://shikimori.one/api/graphql',
+        url: SHIKIMORI_ORIGIN + '/api/graphql',
         method: 'POST',
         contentType: 'application/json',
         dataType: 'json',
@@ -282,6 +292,7 @@
         component: 'full',
         id: card.id,
         method: mediaType,
+        shikimoriId: animeData.id,
         card: card
       });
     }
@@ -565,6 +576,7 @@
     var filterDefaults = Lampa.Storage.get(FILTERS_STORAGE_KEY, {}) || {};
     var defaultFilterState = { seasons: getSeason(new Date()), sort: 'popularity' };
     var filterState = $.extend({}, defaultFilterState, filterDefaults, object);
+    var appliedFilters;
     var retryButton = null;
     var retryStatus = null;
     var loadingStatus = null;
@@ -685,25 +697,21 @@
       }
     };
 
-    // Legacy storage may contain season/sort codes that Shikimori rejects
-    // (e.g. "1990x" from older year-filter versions), which fails the whole
-    // catalogue request with InvalidParameterError. Reset unknown values to
-    // the current-season/popularity defaults so a poisoned storage self-heals.
+    // Validate both restored activity parameters and legacy storage before paging.
     function sanitizeFilterState() {
-      var seasonCodes = {};
-      filters.year.items.concat(filters.season.items).forEach(function (item) {
-        if (item && item.code != null) seasonCodes[String(item.code)] = true;
-      });
-      if (!seasonCodes[String(filterState.seasons == null ? '' : filterState.seasons)]) {
-        filterState.seasons = defaultFilterState.seasons;
+      function validate(key, choices) {
+        var value = filterState[key];
+        if (!choices.some(function (item) { return item.code === String(value); })) {
+          filterState[key] = defaultFilterState[key] || '';
+        }
       }
-      var sortCodes = {};
-      filters.sort.items.forEach(function (item) {
-        if (item && item.code != null) sortCodes[String(item.code)] = true;
+      validate('seasons', filters.year.items.concat(filters.season.items));
+      validate('sort', filters.sort.items);
+      validate('kind', filters.type.items);
+      ['status', 'score', 'rating', 'duration'].forEach(function (key) {
+        validate(key, filters[key].items);
       });
-      if (!sortCodes[String(filterState.sort == null ? '' : filterState.sort)]) {
-        filterState.sort = defaultFilterState.sort;
-      }
+      if (!/^\d+(,\d+)*$/.test(filterState.genre)) filterState.genre = '';
     }
 
     function restoreFilterSelection() {
@@ -813,7 +821,7 @@
         var attempts = 0;
         function requestGenres() {
           if (!inited) return;
-          network.get('https://shikimori.one/api/genres', ready, function (error) {
+          network.get(SHIKIMORI_ORIGIN + '/api/genres', ready, function (error) {
             if (!inited) return;
             if (attempts++ < 2) requestGenres();
             else {
@@ -830,23 +838,21 @@
     }
 
     function buildFilterParams() {
-      // Query parameters are derived from the canonical state, never from asynchronously
-      // populated Select items. This keeps page 1 and every later page identical.
-      var params = {};
+      // An explicit empty season overrides the current-season default on the next screen.
+      var params = { seasons: filterState.seasons };
       if (filterState.genre) params.genre = String(filterState.genre);
       if (filterState.search) params.search = String(filterState.search).trim();
       if (filterState.kind) params.kind = String(filterState.kind);
-      ['status', 'score', 'rating', 'duration', 'seasons'].forEach(function (key) {
+      ['status', 'score', 'rating', 'duration'].forEach(function (key) {
         if (filterState[key] != null && filterState[key] !== '') params[key] = String(filterState[key]);
       });
       params.sort = filterState.sort || 'ranked';
       return params;
     }
 
-    function persistFilters() {
-      var params = buildFilterParams();
-      Lampa.Storage.set(FILTERS_STORAGE_KEY, params);
-      return params;
+    function discardDraft() {
+      filterState = $.extend({}, appliedFilters);
+      restoreFilterSelection();
     }
 
     function openSingleFilter(key, onReturn) {
@@ -971,14 +977,15 @@
           var value = chosen && chosen.code;
           selectedSingle(filters.sort, value);
           filterState.sort = value || 'popularity';
-          persistFilters();
           applyFilters();
         }
       });
     }
 
     function applyFilters() {
-      var params = persistFilters();
+      var params = buildFilterParams();
+      Lampa.Storage.set(FILTERS_STORAGE_KEY, $.extend({}, params));
+      discardDraft();
       params.url = '';
       params.title = params.search ? 'Shikimori: ' + escapeHtml(params.search) : 'Shikimori';
       params.component = 'LMEShikimori';
@@ -998,7 +1005,6 @@
       filterState.genre = '';
       selectedSingle(filters.sort, 'popularity');
       selectedSingle(filters.season, filterState.seasons);
-      Lampa.Storage.set(FILTERS_STORAGE_KEY, buildFilterParams());
       mainFilterMenu();
     }
 
@@ -1013,7 +1019,10 @@
           { title: 'Сезон выхода', subtitle: filterSummary('season'), group: 'season' },
           { title: 'Сбросить фильтры', resetFilters: true }
         ],
-        onBack: function () { Lampa.Controller.toggle('content'); },
+        onBack: function () {
+          discardDraft();
+          Lampa.Controller.toggle('content');
+        },
         onSelect: function (chosen) {
           if (chosen && chosen.applyFilters) applyFilters();
           else if (chosen && chosen.resetFilters) resetFilters();
@@ -1094,6 +1103,8 @@
       var _this = this;
       inited = true;
       sanitizeFilterState();
+      // Each activity owns one query. Menu edits only affect the next activity.
+      appliedFilters = buildFilterParams();
       restoreFilterSelection();
       this.activity.loader(true);
       this.headeraction();
@@ -1123,8 +1134,7 @@
       if (!inited || loading || !hasMore) return;
       loading = true;
       showLoadingStatus(page, !!isRetry);
-      var filterParams = buildFilterParams();
-      var params = $.extend({}, filterParams, object, { page: page });
+      var params = $.extend({}, appliedFilters, { page: page });
 
       function complete(result) {
         if (!inited) return;
@@ -1183,7 +1193,7 @@
     this.empty = function () {
       var empty = new Lampa.Empty();
       html.empty().append(empty.render(true));
-      this.start = empty.start;
+      this.start = empty.start.bind(empty);
       this.activity.loader(false);
       this.activity.toggle();
     };
@@ -1225,6 +1235,7 @@
     };
 
     this.back = function () {
+      lookupNetwork.clear();
       // Leaving the catalogue resets filters and title search to current-season/popularity defaults.
       filterState = { seasons: getSeason(new Date()), sort: 'popularity' };
       Lampa.Storage.set(FILTERS_STORAGE_KEY, buildFilterParams());
@@ -1256,8 +1267,7 @@
       Lampa.Controller.toggle('content');
     };
 
-    this.pause = function () {};
-    this.stop = function () {};
+    this.pause = this.stop = function () { lookupNetwork.clear(); };
     this.render = function (js) {
       return js ? html : $(html);
     };
@@ -1336,19 +1346,11 @@
 
       var token = ++fullGeneration;
       var activity = event.object.activity;
+      var season = event.object.episode_season;
       fullNetwork.clear();
 
-      var mapUrl = 'https://arm.haglund.dev/api/v2/themoviedb?id=' +
-        encodeURIComponent(event.object.id);
-
-      requestGet(fullNetwork, mapUrl, function (mappingResponse) {
-        if (token !== fullGeneration) return;
-
-        var mapping = Array.isArray(mappingResponse) ? mappingResponse[0] : mappingResponse;
-        var malId = mapping && mapping.myanimelist;
-        if (!malId) return;
-
-        var animeUrl = 'https://shikimori.one/api/animes/' + encodeURIComponent(malId);
+      function loadAnime(id) {
+        var animeUrl = SHIKIMORI_ORIGIN + '/api/animes/' + encodeURIComponent(id);
         requestGet(fullNetwork, animeUrl, function (animeResponse) {
           if (token !== fullGeneration) return;
           renderShikimori(activity, animeResponse);
@@ -1357,6 +1359,28 @@
             console.warn('Shikimori: не удалось получить информацию об аниме', error);
           }
         });
+      }
+
+      // Several Shikimori entries can share a TMDB series, even within one season.
+      if (event.object.shikimoriId) {
+        loadAnime(event.object.shikimoriId);
+        return;
+      }
+
+      var mapUrl = 'https://arm.haglund.dev/api/v2/themoviedb?id=' +
+        encodeURIComponent(event.object.id);
+
+      requestGet(fullNetwork, mapUrl, function (mappingResponse) {
+        if (token !== fullGeneration) return;
+
+        var mappings = Array.isArray(mappingResponse) ? mappingResponse : [mappingResponse];
+        var matches = mappings.filter(function (mapping) {
+          if (!mapping || !mapping.myanimelist) return false;
+          if (event.object.method === 'movie' && mapping.media && mapping.media !== 'MOVIE') return false;
+          if (event.object.method === 'tv' && mapping.media === 'MOVIE') return false;
+          return season == null || String(mapping['themoviedb-season']) === String(season);
+        });
+        if (matches.length === 1) loadAnime(matches[0].myanimelist);
       }, function (error) {
         if (token === fullGeneration) {
           console.warn('Shikimori: не удалось сопоставить TMDB ID', error);
